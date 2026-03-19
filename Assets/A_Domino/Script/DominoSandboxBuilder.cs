@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.EventSystems;
+using UnityEngine.Rendering;
 
 public class DominoSandboxBuilder : MonoBehaviour
 {
@@ -151,7 +152,16 @@ public class DominoSandboxBuilder : MonoBehaviour
     private readonly List<PlacedObjectData> placedObjects = new List<PlacedObjectData>();
     private readonly List<PlacedObjectSnapshot> savedSnapshot = new List<PlacedObjectSnapshot>();
 
-    private static MaterialPropertyBlock sharedPropertyBlock;
+    private readonly Dictionary<string, Material> runtimeMaterialCache = new Dictionary<string, Material>();
+
+    [Header("Render Optimization")]
+    [SerializeField] private bool optimizePlacedRenderers = true;
+    [SerializeField] private bool disablePlacedShadowCasting = true;
+    [SerializeField] private bool disablePlacedReceiveShadows = true;
+    [SerializeField] private bool disableLightProbes = true;
+    [SerializeField] private bool disableReflectionProbes = true;
+    [SerializeField] private bool disableMotionVectors = true;
+    [SerializeField] private bool disableDynamicOcclusion = true;
 
     public int SelectedPlaceableIndex => selectedPlaceableIndex;
     public bool EraseModeActive => isEraseMode;
@@ -184,6 +194,22 @@ public class DominoSandboxBuilder : MonoBehaviour
         DisableAction(holdMiddleMouseAction);
         DisableAction(toggleEraseModeAction);
         DisableAction(resetSnapshotAction);
+    }
+
+    private void OnDestroy()
+    {
+        ClearRuntimeMaterialCache();
+    }
+
+    private void ClearRuntimeMaterialCache()
+    {
+        foreach (var kvp in runtimeMaterialCache)
+        {
+            if (kvp.Value != null)
+                Destroy(kvp.Value);
+        }
+
+        runtimeMaterialCache.Clear();
     }
 
     private void Start()
@@ -939,10 +965,16 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         Color placedColor = currentPlaceableColor;
 
+        Renderer[] spawnedRenderers = spawned.GetComponentsInChildren<Renderer>(true);
+
         if (def.supportsColorOverride && def.baseMaterial != null)
         {
-            Renderer[] renderers = spawned.GetComponentsInChildren<Renderer>(true);
-            ApplySharedMaterialAndColorOverride(renderers, def.baseMaterial, placedColor);
+            ApplySharedMaterialAndColorOverride(spawnedRenderers, def.baseMaterial, placedColor);
+        }
+        else if (optimizePlacedRenderers)
+        {
+            for (int i = 0; i < spawnedRenderers.Length; i++)
+                OptimizeRendererForDomino(spawnedRenderers[i]);
         }
 
         placedObjects.Add(new PlacedObjectData
@@ -1203,10 +1235,16 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         Color placedColor = currentPlaceableColor;
 
+        Renderer[] spawnedRenderers = spawned.GetComponentsInChildren<Renderer>(true);
+
         if (selected.supportsColorOverride && selected.baseMaterial != null)
         {
-            Renderer[] renderers = spawned.GetComponentsInChildren<Renderer>(true);
-            ApplySharedMaterialAndColorOverride(renderers, selected.baseMaterial, placedColor);
+            ApplySharedMaterialAndColorOverride(spawnedRenderers, selected.baseMaterial, placedColor);
+        }
+        else if (optimizePlacedRenderers)
+        {
+            for (int i = 0; i < spawnedRenderers.Length; i++)
+                OptimizeRendererForDomino(spawnedRenderers[i]);
         }
 
         placedObjects.Add(new PlacedObjectData
@@ -1523,10 +1561,16 @@ public class DominoSandboxBuilder : MonoBehaviour
         foreach (Rigidbody rb in rbs)
             ConfigurePlacedStaticBody(rb);
 
+        Renderer[] spawnedRenderers = spawned.GetComponentsInChildren<Renderer>(true);
+
         if (def.supportsColorOverride && def.baseMaterial != null)
         {
-            Renderer[] renderers = spawned.GetComponentsInChildren<Renderer>(true);
-            ApplySharedMaterialAndColorOverride(renderers, def.baseMaterial, snapshot.color);
+            ApplySharedMaterialAndColorOverride(spawnedRenderers, def.baseMaterial, snapshot.color);
+        }
+        else if (optimizePlacedRenderers)
+        {
+            for (int i = 0; i < spawnedRenderers.Length; i++)
+                OptimizeRendererForDomino(spawnedRenderers[i]);
         }
 
         placedObjects.Add(new PlacedObjectData
@@ -1654,11 +1698,18 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         foreach (Renderer rend in renderers)
         {
-            Material[] mats = new Material[rend.sharedMaterials.Length];
-            for (int i = 0; i < mats.Length; i++)
+            if (rend == null)
+                continue;
+
+            int matCount = rend.sharedMaterials != null && rend.sharedMaterials.Length > 0
+                ? rend.sharedMaterials.Length
+                : 1;
+
+            Material[] mats = new Material[matCount];
+            for (int i = 0; i < matCount; i++)
                 mats[i] = mat;
 
-            rend.materials = mats;
+            rend.sharedMaterials = mats;
         }
     }
 
@@ -1667,8 +1718,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         if (renderers == null || sharedMat == null)
             return;
 
-        if (sharedPropertyBlock == null)
-            sharedPropertyBlock = new MaterialPropertyBlock();
+        Material cachedVariant = GetOrCreateColoredSharedMaterial(sharedMat, color);
 
         foreach (Renderer rend in renderers)
         {
@@ -1681,19 +1731,62 @@ public class DominoSandboxBuilder : MonoBehaviour
 
             Material[] mats = new Material[matCount];
             for (int i = 0; i < matCount; i++)
-                mats[i] = sharedMat;
+                mats[i] = cachedVariant;
 
             rend.sharedMaterials = mats;
 
-            rend.GetPropertyBlock(sharedPropertyBlock);
-
-            if (sharedMat.HasProperty(baseColorProperty))
-                sharedPropertyBlock.SetColor(baseColorProperty, color);
-            else if (sharedMat.HasProperty(colorPropertyFallback))
-                sharedPropertyBlock.SetColor(colorPropertyFallback, color);
-
-            rend.SetPropertyBlock(sharedPropertyBlock);
+            if (optimizePlacedRenderers)
+                OptimizeRendererForDomino(rend);
         }
+    }
+
+    private Material GetOrCreateColoredSharedMaterial(Material baseMat, Color color)
+    {
+        if (baseMat == null)
+            return null;
+
+        string key = GetMaterialCacheKey(baseMat, color);
+
+        if (runtimeMaterialCache.TryGetValue(key, out Material cached) && cached != null)
+            return cached;
+
+        Material runtimeMat = new Material(baseMat);
+        runtimeMat.name = $"{baseMat.name}_Runtime_{ColorUtility.ToHtmlStringRGBA(color)}";
+        runtimeMat.enableInstancing = true;
+
+        SetMaterialColor(runtimeMat, color);
+
+        runtimeMaterialCache[key] = runtimeMat;
+        return runtimeMat;
+    }
+
+    private string GetMaterialCacheKey(Material baseMat, Color color)
+    {
+        return baseMat.GetInstanceID() + "_" + ColorUtility.ToHtmlStringRGBA(color);
+    }
+
+    private void OptimizeRendererForDomino(Renderer rend)
+    {
+        if (rend == null)
+            return;
+
+        if (disablePlacedShadowCasting)
+            rend.shadowCastingMode = ShadowCastingMode.Off;
+
+        if (disablePlacedReceiveShadows)
+            rend.receiveShadows = false;
+
+        if (disableLightProbes)
+            rend.lightProbeUsage = LightProbeUsage.Off;
+
+        if (disableReflectionProbes)
+            rend.reflectionProbeUsage = ReflectionProbeUsage.Off;
+
+        if (disableMotionVectors)
+            rend.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+
+        if (disableDynamicOcclusion)
+            rend.allowOcclusionWhenDynamic = false;
     }
 
     private bool IsBuildInputBlocked()

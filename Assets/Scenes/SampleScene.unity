@@ -3095,7 +3095,7 @@ GameObject:
   - component: {fileID: 1591569861}
   - component: {fileID: 1591569860}
   m_Layer: 6
-  m_Name: S
+  m_Name: Ground
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
