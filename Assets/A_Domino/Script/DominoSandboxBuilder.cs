@@ -84,6 +84,22 @@ public class DominoSandboxBuilder : MonoBehaviour
     [SerializeField] private bool placeSidewaysOnX = false;
     [SerializeField] private float sidewaysXAngle = 90f;
 
+    [Header("Placement Pivot")]
+    [SerializeField] private bool allowCornerPivotEditing = true;
+    [SerializeField] private float pivotAdjustWorldThreshold = 0.03f;
+    [SerializeField] private bool drawPivotDebug = false;
+    [SerializeField] private GameObject placementPivotIndicatorPrefab;
+    [SerializeField] private Vector3 placementPivotIndicatorRotationOffset = Vector3.zero;
+    [SerializeField] private Vector3 placementPivotIndicatorPositionOffset = Vector3.up * 0.005f;
+
+    [Header("Magnet Mode")]
+    [SerializeField] private bool magnetModeEnabled = true;
+    [SerializeField] private float magnetSnapRadius = 0.35f;
+    [SerializeField] private float magnetGridSize = 1f;
+    [SerializeField] private float magnetGridLineSnapThreshold = 0.2f;
+    [SerializeField] private GameObject magnetModeOnText;
+    [SerializeField] private GameObject magnetModeOffText;
+
     [Header("Prefab Rotation Fix")]
     [SerializeField] private Vector3 prefabRotationOffset = Vector3.zero;
 
@@ -178,6 +194,18 @@ public class DominoSandboxBuilder : MonoBehaviour
     private Vector3 previewPosition;
     private Quaternion previewRotation;
 
+    private bool hasCustomPlacementPivot;
+    private Vector3 currentLocalPlacementPivot;
+    private bool pivotAdjustHeldLastFrame;
+    private Vector3 pivotAdjustReferenceHitPoint;
+    private Vector3 previewPivotWorld;
+    private Vector3 previewResolvedLocalPivot;
+    private GameObject placementPivotIndicatorInstance;
+    private Vector3 placementPivotIndicatorInitialScale = Vector3.one;
+    private GameObject pushPointIndicatorInstance;
+    private Vector3 pushPointIndicatorInitialScale = Vector3.one;
+    private bool isMagnetMode;
+
     private bool isEraseMode;
     private bool isPushMode;
     private bool chainPhysicsActivated;
@@ -221,6 +249,7 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private void OnDisable()
     {
+        SetPlacementPivotIndicatorVisible(false);
         DisableAction(pointAction);
         DisableAction(rotateLeftAction);
         DisableAction(rotateRightAction);
@@ -234,6 +263,12 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private void OnDestroy()
     {
+        if (placementPivotIndicatorInstance != null)
+            Destroy(placementPivotIndicatorInstance);
+
+        if (pushPointIndicatorInstance != null)
+            Destroy(pushPointIndicatorInstance);
+
         ClearRuntimeMaterialCache();
         ClearPathPreviewGhosts();
     }
@@ -277,7 +312,10 @@ public class DominoSandboxBuilder : MonoBehaviour
         }
 
         RebuildPreview();
+        EnsurePlacementPivotIndicatorInstance();
+        EnsurePushPointIndicatorInstance();
         RefreshPushModeVisuals();
+        RefreshMagnetModeVisuals();
 
         snapshotDirty = true;
         nextAutoSnapshotTime = Time.time + autoSnapshotInterval;
@@ -292,29 +330,36 @@ public class DominoSandboxBuilder : MonoBehaviour
         HandleSnapshotResetInput();
         HandleAutoSnapshot();
 
+        HandleMagnetModeToggle();
         HandlePushModeToggle();
         HandleEraseModeToggle();
 
         if (isPathMode)
         {
+            SetPlacementPivotIndicatorVisible(false);
+            HandleRotation();
             HandlePathMode();
             return;
         }
 
         if (isPushMode)
         {
+            SetPlacementPivotIndicatorVisible(false);
             HandlePushMode();
             return;
         }
 
         if (isEraseMode)
         {
+            SetPlacementPivotIndicatorVisible(false);
             HandleEraseMode();
             return;
         }
 
+        HandlePlacementPivotAdjustment();
         HandleRotation();
         UpdatePreview();
+        UpdatePlacementPivotIndicator();
         HandlePlacement();
     }
 
@@ -460,8 +505,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         pathPreviewPositions.Clear();
         pathPreviewRotations.Clear();
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         ClearPathPreviewGhosts();
         ClearCurrentPlacedObjectsImmediate();
@@ -652,8 +696,7 @@ public class DominoSandboxBuilder : MonoBehaviour
 
             SetPreviewVisible(false);
 
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
         }
         else
         {
@@ -712,8 +755,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         if (pushModeText != null)
             pushModeText.SetActive(isPushMode);
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         RefreshPushModeHiddenUI();
     }
@@ -730,6 +772,30 @@ public class DominoSandboxBuilder : MonoBehaviour
             if (uiObjectsToHideInPushMode[i] != null)
                 uiObjectsToHideInPushMode[i].SetActive(shouldShow);
         }
+    }
+
+    private void HandleMagnetModeToggle()
+    {
+        if (!magnetModeEnabled || Keyboard.current == null)
+            return;
+
+        if (!Keyboard.current.vKey.wasPressedThisFrame)
+            return;
+
+        isMagnetMode = !isMagnetMode;
+        RefreshMagnetModeVisuals();
+
+        if (debugLogs)
+            Debug.Log($"[DominoSandboxBuilder] Magnet mode: {(isMagnetMode ? "ON" : "OFF")}");
+    }
+
+    private void RefreshMagnetModeVisuals()
+    {
+        if (magnetModeOnText != null)
+            magnetModeOnText.SetActive(isMagnetMode);
+
+        if (magnetModeOffText != null)
+            magnetModeOffText.SetActive(!isMagnetMode);
     }
 
     private void HandleEraseModeToggle()
@@ -760,8 +826,7 @@ public class DominoSandboxBuilder : MonoBehaviour
     {
         canPlace = false;
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         if (IsCommonInputBlocked())
         {
@@ -1607,15 +1672,13 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (buildCamera == null || pointAction == null || pointAction.action == null)
         {
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
             return;
         }
 
         if (IsCommonInputBlocked())
         {
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
             return;
         }
 
@@ -1627,16 +1690,14 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (!Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, pushMask, QueryTriggerInteraction.Ignore))
         {
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
             return;
         }
 
         GameObject placedRoot = FindPlacedRoot(hit.collider.transform);
         if (placedRoot == null)
         {
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
             return;
         }
 
@@ -1646,8 +1707,7 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (targetRb == null)
         {
-            if (pushPointIndicator != null)
-                pushPointIndicator.SetActive(false);
+            SetPushPointIndicatorVisible(false);
             return;
         }
 
@@ -1659,14 +1719,15 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private void UpdatePushIndicator(RaycastHit hit)
     {
-        if (pushPointIndicator == null)
+        EnsurePushPointIndicatorInstance();
+        if (pushPointIndicatorInstance == null)
             return;
 
-        pushPointIndicator.SetActive(true);
-        pushPointIndicator.transform.position = hit.point + hit.normal * pushPointOffset;
-
+        Vector3 indicatorPosition = hit.point + hit.normal * pushPointOffset;
         Vector3 lookDir = hit.normal.sqrMagnitude > 0.0001f ? hit.normal : Vector3.up;
-        pushPointIndicator.transform.rotation = Quaternion.LookRotation(lookDir, Vector3.up);
+
+        UpdatePushPointIndicatorTransform(indicatorPosition, Quaternion.LookRotation(lookDir, Vector3.up));
+        SetPushPointIndicatorVisible(true);
     }
 
     private void PushPlacedObject(GameObject placedRoot, Rigidbody targetRb, RaycastHit hit)
@@ -1739,8 +1800,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         canPlace = false;
         SetPreviewVisible(false);
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         if (IsCommonInputBlocked())
             return;
@@ -1791,41 +1851,676 @@ public class DominoSandboxBuilder : MonoBehaviour
         if (selected != null && selected.supportsColorOverride)
             UpdatePreviewMaterialColor();
 
-        Vector2 screenPos = pointAction.action.ReadValue<Vector2>();
-        Ray ray = buildCamera.ScreenPointToRay(screenPos);
-
-        if (drawRay)
-            Debug.DrawRay(ray.origin, ray.direction * maxRayDistance, Color.green);
-
-        if (Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, placementMask, QueryTriggerInteraction.Ignore))
+        if (TryGetPlacementPoseFromCursor(GetPlacementRotation(), out Vector3 solvedPosition, out Quaternion solvedRotation, out Vector3 solvedPivotWorld))
         {
-            if (selected == null || selected.prefab == null)
-            {
-                canPlace = false;
-                SetPreviewVisible(false);
-                return;
-            }
-
-            previewRotation = GetPlacementRotation();
-
-            if (!TryGetPlacementVerticalExtent(selected.prefab, previewRotation, out float halfHeight))
-            {
-                canPlace = false;
-                SetPreviewVisible(false);
-                return;
-            }
-
             canPlace = true;
-            previewPosition = hit.point + hit.normal * (halfHeight + surfaceOffset);
-
+            previewPosition = solvedPosition;
+            previewRotation = solvedRotation;
+            previewPivotWorld = solvedPivotWorld;
             previewInstance.transform.SetPositionAndRotation(previewPosition, previewRotation);
             SetPreviewVisible(true);
         }
         else
         {
             canPlace = false;
+            previewPivotWorld = Vector3.zero;
             SetPreviewVisible(false);
+            SetPlacementPivotIndicatorVisible(false);
         }
+    }
+
+    private void HandlePlacementPivotAdjustment()
+    {
+        if (!allowCornerPivotEditing)
+        {
+            pivotAdjustHeldLastFrame = false;
+            return;
+        }
+
+        bool ctrlHeld = Keyboard.current != null && Keyboard.current.leftCtrlKey.isPressed;
+
+        if (!ctrlHeld || IsBuildInputBlocked())
+        {
+            pivotAdjustHeldLastFrame = false;
+            return;
+        }
+
+        if (!TryGetRawPlacementHitPoint(out Vector3 currentHitPoint, out _))
+        {
+            pivotAdjustHeldLastFrame = false;
+            return;
+        }
+
+        if (!pivotAdjustHeldLastFrame)
+        {
+            pivotAdjustHeldLastFrame = true;
+            pivotAdjustReferenceHitPoint = currentHitPoint;
+            return;
+        }
+
+        Vector3 flatDelta = Vector3.ProjectOnPlane(currentHitPoint - pivotAdjustReferenceHitPoint, Vector3.up);
+
+        Quaternion rotation = GetPlacementRotation();
+        if (TryGetNearestSupportPivotFromDelta(flatDelta, rotation, out Vector3 chosenPivot))
+        {
+            Vector3 previousPivot = currentLocalPlacementPivot;
+            bool previousWasCustom = hasCustomPlacementPivot;
+
+            currentLocalPlacementPivot = chosenPivot;
+            hasCustomPlacementPivot = !IsBottomCenterPivot(chosenPivot, rotation);
+
+            if (debugLogs && (!previousWasCustom || (previousPivot - currentLocalPlacementPivot).sqrMagnitude > 0.000001f || previousWasCustom != hasCustomPlacementPivot))
+                Debug.Log($"[DominoSandboxBuilder] Placement pivot updated -> local {currentLocalPlacementPivot} | mode {(hasCustomPlacementPivot ? "custom" : "bottom-center")}");
+        }
+    }
+
+    public void ResetPlacementPivotToDefault()
+    {
+        hasCustomPlacementPivot = false;
+        currentLocalPlacementPivot = Vector3.zero;
+        pivotAdjustHeldLastFrame = false;
+
+        if (debugLogs)
+            Debug.Log("[DominoSandboxBuilder] Placement pivot reset to default bottom center.");
+    }
+
+    private bool TryGetRawPlacementHitPoint(out Vector3 hitPoint, out Vector3 hitNormal)
+    {
+        hitPoint = Vector3.zero;
+        hitNormal = Vector3.up;
+
+        if (buildCamera == null || pointAction == null || pointAction.action == null)
+            return false;
+
+        Vector2 screenPos = pointAction.action.ReadValue<Vector2>();
+        Ray ray = buildCamera.ScreenPointToRay(screenPos);
+
+        if (drawRay)
+            Debug.DrawRay(ray.origin, ray.direction * maxRayDistance, Color.green);
+
+        if (!Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, placementMask, QueryTriggerInteraction.Ignore))
+            return false;
+
+        hitPoint = hit.point;
+        hitNormal = hit.normal.sqrMagnitude > 0.0001f ? hit.normal.normalized : Vector3.up;
+        return true;
+    }
+
+    private bool TryGetPlacementPoseFromCursor(Quaternion rotation, out Vector3 solvedPosition, out Quaternion solvedRotation, out Vector3 solvedPivotWorld)
+    {
+        solvedPosition = Vector3.zero;
+        solvedRotation = rotation;
+        solvedPivotWorld = Vector3.zero;
+
+        if (!TryGetRawPlacementHitPoint(out Vector3 hitPoint, out Vector3 hitNormal))
+            return false;
+
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected == null || selected.prefab == null)
+            return false;
+
+        if (!TryResolvePlacementPivotLocal(selected.prefab, rotation, out Vector3 localPivot))
+            return false;
+
+        Vector3 unsnappedPivotWorld = hitPoint + hitNormal * surfaceOffset;
+        Vector3 finalPivotWorld = unsnappedPivotWorld;
+
+        if (isMagnetMode)
+            finalPivotWorld = GetBestMagnetPivotWorld(unsnappedPivotWorld, selected.prefab, rotation, localPivot);
+
+        solvedPivotWorld = finalPivotWorld;
+        solvedPosition = solvedPivotWorld - (rotation * localPivot);
+        return true;
+    }
+
+    private bool TryResolvePlacementPivotLocal(GameObject prefab, Quaternion rotation, out Vector3 localPivot)
+    {
+        localPivot = Vector3.zero;
+
+        if (!TryGetSupportLocalPoints(prefab, rotation, out List<Vector3> supportPoints))
+            return false;
+
+        if (supportPoints == null || supportPoints.Count == 0)
+            return false;
+
+        Vector3 bottomCenter = GetBottomCenterPivot(supportPoints);
+
+        if (hasCustomPlacementPivot)
+        {
+            int bestIndex = -1;
+            float bestDistance = float.MaxValue;
+
+            for (int i = 0; i < supportPoints.Count; i++)
+            {
+                float d = (supportPoints[i] - currentLocalPlacementPivot).sqrMagnitude;
+                if (d < bestDistance)
+                {
+                    bestDistance = d;
+                    bestIndex = i;
+                }
+            }
+
+            if (bestIndex >= 0)
+            {
+                localPivot = supportPoints[bestIndex];
+                previewResolvedLocalPivot = localPivot;
+                currentLocalPlacementPivot = localPivot;
+                return true;
+            }
+        }
+
+        localPivot = bottomCenter;
+        previewResolvedLocalPivot = localPivot;
+        currentLocalPlacementPivot = localPivot;
+        return true;
+    }
+
+    private bool TryGetNearestSupportPivotFromDelta(Vector3 worldDelta, Quaternion rotation, out Vector3 chosenPivot)
+    {
+        chosenPivot = Vector3.zero;
+
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected == null || selected.prefab == null)
+            return false;
+
+        if (!TryGetSupportLocalPoints(selected.prefab, rotation, out List<Vector3> supportPoints))
+            return false;
+
+        if (supportPoints == null || supportPoints.Count == 0)
+            return false;
+
+        Vector3 bottomCenter = GetBottomCenterPivot(supportPoints);
+        Vector3 flatDelta = Vector3.ProjectOnPlane(worldDelta, Vector3.up);
+
+        float maxRadius = 0f;
+        List<Vector3> candidateVectors = new List<Vector3>(supportPoints.Count);
+
+        for (int i = 0; i < supportPoints.Count; i++)
+        {
+            Vector3 worldCandidate = rotation * (supportPoints[i] - bottomCenter);
+            worldCandidate = Vector3.ProjectOnPlane(worldCandidate, Vector3.up);
+            candidateVectors.Add(worldCandidate);
+
+            float mag = worldCandidate.magnitude;
+            if (mag > maxRadius)
+                maxRadius = mag;
+        }
+
+        if (flatDelta.magnitude < pivotAdjustWorldThreshold)
+        {
+            chosenPivot = bottomCenter;
+            return true;
+        }
+
+        Vector3 desired = maxRadius > 0.0001f ? Vector3.ClampMagnitude(flatDelta, maxRadius) : Vector3.zero;
+
+        float bestDistance = desired.sqrMagnitude;
+        chosenPivot = bottomCenter;
+
+        for (int i = 0; i < supportPoints.Count; i++)
+        {
+            float d = (candidateVectors[i] - desired).sqrMagnitude;
+            if (d < bestDistance)
+            {
+                bestDistance = d;
+                chosenPivot = supportPoints[i];
+            }
+        }
+
+        return true;
+    }
+
+    private Vector3 GetBottomCenterPivot(List<Vector3> supportPoints)
+    {
+        if (supportPoints == null || supportPoints.Count == 0)
+            return Vector3.zero;
+
+        Vector3 sum = Vector3.zero;
+        for (int i = 0; i < supportPoints.Count; i++)
+            sum += supportPoints[i];
+
+        return sum / supportPoints.Count;
+    }
+
+    private bool IsBottomCenterPivot(Vector3 candidatePivot, Quaternion rotation)
+    {
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected == null || selected.prefab == null)
+            return true;
+
+        if (!TryGetSupportLocalPoints(selected.prefab, rotation, out List<Vector3> supportPoints))
+            return true;
+
+        Vector3 bottomCenter = GetBottomCenterPivot(supportPoints);
+        return (candidatePivot - bottomCenter).sqrMagnitude <= 0.000001f;
+    }
+
+    private void EnsurePlacementPivotIndicatorInstance()
+    {
+        if (placementPivotIndicatorInstance != null || placementPivotIndicatorPrefab == null)
+            return;
+
+        placementPivotIndicatorInstance = Instantiate(placementPivotIndicatorPrefab, Vector3.zero, Quaternion.identity);
+        placementPivotIndicatorInstance.name = placementPivotIndicatorPrefab.name + "_PlacementPivotIndicator";
+        placementPivotIndicatorInitialScale = placementPivotIndicatorInstance.transform.localScale;
+        placementPivotIndicatorInstance.SetActive(false);
+    }
+
+    private void SetPlacementPivotIndicatorVisible(bool visible)
+    {
+        if (placementPivotIndicatorInstance != null)
+            placementPivotIndicatorInstance.SetActive(visible);
+    }
+
+    private void EnsurePushPointIndicatorInstance()
+    {
+        if (pushPointIndicatorInstance != null || pushPointIndicator == null)
+            return;
+
+        pushPointIndicatorInstance = Instantiate(pushPointIndicator, Vector3.zero, Quaternion.identity);
+        pushPointIndicatorInstance.name = pushPointIndicator.name + "_RuntimePushIndicator";
+        pushPointIndicatorInitialScale = pushPointIndicatorInstance.transform.localScale;
+        pushPointIndicatorInstance.SetActive(false);
+    }
+
+    private void SetPushPointIndicatorVisible(bool visible)
+    {
+        EnsurePushPointIndicatorInstance();
+
+        if (pushPointIndicatorInstance != null)
+            pushPointIndicatorInstance.SetActive(visible);
+    }
+
+    private void UpdatePushPointIndicatorTransform(Vector3 position, Quaternion rotation)
+    {
+        EnsurePushPointIndicatorInstance();
+
+        if (pushPointIndicatorInstance == null)
+            return;
+
+        pushPointIndicatorInstance.transform.position = position;
+        pushPointIndicatorInstance.transform.rotation = rotation;
+        pushPointIndicatorInstance.transform.localScale = pushPointIndicatorInitialScale;
+    }
+
+    private void UpdatePlacementPivotIndicator()
+    {
+        EnsurePlacementPivotIndicatorInstance();
+
+        if (placementPivotIndicatorInstance == null)
+            return;
+
+        if (!canPlace || previewInstance == null || isPathMode || isPushMode || isEraseMode)
+        {
+            placementPivotIndicatorInstance.SetActive(false);
+            return;
+        }
+
+        placementPivotIndicatorInstance.SetActive(true);
+        placementPivotIndicatorInstance.transform.position = previewPivotWorld + (previewRotation * placementPivotIndicatorPositionOffset);
+        placementPivotIndicatorInstance.transform.rotation = previewRotation * Quaternion.Euler(placementPivotIndicatorRotationOffset);
+
+        if (drawPivotDebug)
+            Debug.DrawLine(previewPosition, previewPivotWorld, Color.yellow);
+    }
+
+    private Vector3 GetBestMagnetPivotWorld(Vector3 basePivotWorld, GameObject previewPrefab, Quaternion previewRot, Vector3 previewLocalPivot)
+    {
+        Vector3 bestPivot = basePivotWorld;
+        float bestDistance = float.MaxValue;
+
+        if (TryGetNearestPlacedObjectMagnetPoint(basePivotWorld, out Vector3 placedCandidate, out float placedDistance))
+        {
+            bestPivot = placedCandidate;
+            bestDistance = placedDistance;
+        }
+
+        if (TryGetNearestGridMagnetPoint(basePivotWorld, previewPrefab, previewRot, previewLocalPivot, out Vector3 gridCandidate, out float gridDistance)
+            && gridDistance < bestDistance)
+        {
+            bestPivot = gridCandidate;
+            bestDistance = gridDistance;
+        }
+
+        return bestDistance <= magnetSnapRadius ? bestPivot : basePivotWorld;
+    }
+
+    private bool TryGetNearestGridMagnetPoint(Vector3 basePivotWorld, GameObject previewPrefab, Quaternion previewRot, Vector3 previewLocalPivot, out Vector3 snappedPivotWorld, out float snappedDistance)
+    {
+        snappedPivotWorld = basePivotWorld;
+        snappedDistance = float.MaxValue;
+
+        if (previewPrefab == null)
+            return false;
+
+        if (magnetGridSize <= 0.0001f || magnetGridLineSnapThreshold <= 0f)
+            return false;
+
+        if (!TryGetSupportLocalPoints(previewPrefab, previewRot, out List<Vector3> supportLocalPoints))
+            return false;
+
+        Vector3 baseObjectPosition = basePivotWorld - (previewRot * previewLocalPivot);
+        bool found = false;
+
+        for (int i = 0; i < supportLocalPoints.Count; i++)
+        {
+            Vector3 supportWorld = baseObjectPosition + (previewRot * supportLocalPoints[i]);
+
+            if (!TrySnapWorldPointToGrid(supportWorld, out Vector3 snappedSupportWorld, out float supportSnapDistance))
+                continue;
+
+            Vector3 delta = snappedSupportWorld - supportWorld;
+            Vector3 candidatePivotWorld = basePivotWorld + delta;
+            float candidateDistance = delta.magnitude;
+
+            if (candidateDistance < snappedDistance)
+            {
+                snappedDistance = candidateDistance;
+                snappedPivotWorld = candidatePivotWorld;
+                found = true;
+            }
+        }
+
+        return found;
+    }
+
+    private bool TrySnapWorldPointToGrid(Vector3 worldPoint, out Vector3 snappedWorldPoint, out float snapDistance)
+    {
+        snappedWorldPoint = worldPoint;
+        snapDistance = float.MaxValue;
+
+        if (magnetGridSize <= 0.0001f || magnetGridLineSnapThreshold <= 0f)
+            return false;
+
+        float snappedX = Mathf.Round(worldPoint.x / magnetGridSize) * magnetGridSize;
+        float snappedZ = Mathf.Round(worldPoint.z / magnetGridSize) * magnetGridSize;
+
+        bool snapX = Mathf.Abs(worldPoint.x - snappedX) <= magnetGridLineSnapThreshold;
+        bool snapZ = Mathf.Abs(worldPoint.z - snappedZ) <= magnetGridLineSnapThreshold;
+
+        if (!snapX && !snapZ)
+            return false;
+
+        snappedWorldPoint = worldPoint;
+        if (snapX) snappedWorldPoint.x = snappedX;
+        if (snapZ) snappedWorldPoint.z = snappedZ;
+
+        snapDistance = Vector3.Distance(worldPoint, snappedWorldPoint);
+        return true;
+    }
+
+    private bool TryGetNearestPlacedObjectMagnetPoint(Vector3 basePivotWorld, out Vector3 snappedPivotWorld, out float snappedDistance)
+    {
+        snappedPivotWorld = Vector3.zero;
+        snappedDistance = float.MaxValue;
+
+        bool found = false;
+
+        for (int i = 0; i < placedObjects.Count; i++)
+        {
+            PlacedObjectData data = placedObjects[i];
+            if (data == null || data.root == null)
+                continue;
+
+            if (!TryGetPlacedObjectSupportWorldPoints(data.root, out List<Vector3> supportPoints))
+                continue;
+
+            for (int j = 0; j < supportPoints.Count; j++)
+            {
+                float distance = Vector3.Distance(basePivotWorld, supportPoints[j]);
+                if (distance < snappedDistance)
+                {
+                    snappedDistance = distance;
+                    snappedPivotWorld = supportPoints[j];
+                    found = true;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private bool TryGetPlacedObjectSupportWorldPoints(GameObject root, out List<Vector3> supportPoints)
+    {
+        supportPoints = new List<Vector3>();
+
+        if (root == null)
+            return false;
+
+        if (!TryGetGameObjectLocalBounds(root, out Bounds localBounds))
+            return false;
+
+        Quaternion worldRotation = root.transform.rotation;
+        Vector3 worldPosition = root.transform.position;
+
+        Vector3 c = localBounds.center;
+        Vector3 e = localBounds.extents;
+
+        Vector3[] corners = new Vector3[8]
+        {
+            c + new Vector3(-e.x, -e.y, -e.z),
+            c + new Vector3( e.x, -e.y, -e.z),
+            c + new Vector3(-e.x, -e.y,  e.z),
+            c + new Vector3( e.x, -e.y,  e.z),
+            c + new Vector3(-e.x,  e.y, -e.z),
+            c + new Vector3( e.x,  e.y, -e.z),
+            c + new Vector3(-e.x,  e.y,  e.z),
+            c + new Vector3( e.x,  e.y,  e.z)
+        };
+
+        float minWorldY = float.MaxValue;
+        Vector3[] worldCorners = new Vector3[corners.Length];
+
+        for (int i = 0; i < corners.Length; i++)
+        {
+            worldCorners[i] = worldPosition + (worldRotation * corners[i]);
+            if (worldCorners[i].y < minWorldY)
+                minWorldY = worldCorners[i].y;
+        }
+
+        const float supportTolerance = 0.0005f;
+        for (int i = 0; i < worldCorners.Length; i++)
+        {
+            if (Mathf.Abs(worldCorners[i].y - minWorldY) <= supportTolerance)
+                supportPoints.Add(worldCorners[i]);
+        }
+
+        if (supportPoints.Count == 0)
+            return false;
+
+        Vector3 sum = Vector3.zero;
+        for (int i = 0; i < supportPoints.Count; i++)
+            sum += supportPoints[i];
+
+        supportPoints.Add(sum / supportPoints.Count);
+        return true;
+    }
+
+    private bool TryGetGameObjectWorldBounds(GameObject target, out Bounds bounds)
+    {
+        bounds = default;
+
+        if (target == null)
+            return false;
+
+        bool found = false;
+
+        Renderer[] renderers = target.GetComponentsInChildren<Renderer>(true);
+        if (renderers != null && renderers.Length > 0)
+        {
+            bounds = renderers[0].bounds;
+            for (int i = 1; i < renderers.Length; i++)
+                bounds.Encapsulate(renderers[i].bounds);
+            found = true;
+        }
+        else
+        {
+            Collider[] colliders = target.GetComponentsInChildren<Collider>(true);
+            if (colliders != null && colliders.Length > 0)
+            {
+                bounds = colliders[0].bounds;
+                for (int i = 1; i < colliders.Length; i++)
+                    bounds.Encapsulate(colliders[i].bounds);
+                found = true;
+            }
+        }
+
+        return found;
+    }
+
+    private bool TryGetGameObjectLocalBounds(GameObject target, out Bounds localBounds)
+    {
+        localBounds = default;
+
+        if (target == null)
+            return false;
+
+        bool found = false;
+
+        Renderer[] renderers = target.GetComponentsInChildren<Renderer>(true);
+        for (int i = 0; i < renderers.Length; i++)
+        {
+            Bounds rendererLocalBounds = TransformWorldBoundsToLocalBounds(target.transform, renderers[i].bounds);
+            if (!found)
+            {
+                localBounds = rendererLocalBounds;
+                found = true;
+            }
+            else
+            {
+                localBounds.Encapsulate(rendererLocalBounds.min);
+                localBounds.Encapsulate(rendererLocalBounds.max);
+            }
+        }
+
+        if (found)
+            return true;
+
+        Collider[] colliders = target.GetComponentsInChildren<Collider>(true);
+        for (int i = 0; i < colliders.Length; i++)
+        {
+            Bounds colliderLocalBounds = TransformWorldBoundsToLocalBounds(target.transform, colliders[i].bounds);
+            if (!found)
+            {
+                localBounds = colliderLocalBounds;
+                found = true;
+            }
+            else
+            {
+                localBounds.Encapsulate(colliderLocalBounds.min);
+                localBounds.Encapsulate(colliderLocalBounds.max);
+            }
+        }
+
+        return found;
+    }
+
+    private Bounds TransformWorldBoundsToLocalBounds(Transform root, Bounds worldBounds)
+    {
+        Vector3 min = worldBounds.min;
+        Vector3 max = worldBounds.max;
+
+        Vector3[] worldCorners = new Vector3[8]
+        {
+            new Vector3(min.x, min.y, min.z),
+            new Vector3(max.x, min.y, min.z),
+            new Vector3(min.x, min.y, max.z),
+            new Vector3(max.x, min.y, max.z),
+            new Vector3(min.x, max.y, min.z),
+            new Vector3(max.x, max.y, min.z),
+            new Vector3(min.x, max.y, max.z),
+            new Vector3(max.x, max.y, max.z)
+        };
+
+        Vector3 first = root.InverseTransformPoint(worldCorners[0]);
+        Bounds localBounds = new Bounds(first, Vector3.zero);
+
+        for (int i = 1; i < worldCorners.Length; i++)
+            localBounds.Encapsulate(root.InverseTransformPoint(worldCorners[i]));
+
+        return localBounds;
+    }
+
+    private bool TryGetSupportLocalPoints(GameObject prefab, Quaternion rotation, out List<Vector3> supportPoints)
+    {
+        supportPoints = new List<Vector3>();
+
+        if (!TryGetPrefabLocalBounds(prefab, out Bounds localBounds))
+            return false;
+
+        Vector3 c = localBounds.center;
+        Vector3 e = localBounds.extents;
+
+        Vector3[] corners = new Vector3[8]
+        {
+            c + new Vector3(-e.x, -e.y, -e.z),
+            c + new Vector3( e.x, -e.y, -e.z),
+            c + new Vector3(-e.x, -e.y,  e.z),
+            c + new Vector3( e.x, -e.y,  e.z),
+            c + new Vector3(-e.x,  e.y, -e.z),
+            c + new Vector3( e.x,  e.y, -e.z),
+            c + new Vector3(-e.x,  e.y,  e.z),
+            c + new Vector3( e.x,  e.y,  e.z)
+        };
+
+        float minWorldY = float.MaxValue;
+        Vector3[] rotated = new Vector3[8];
+
+        for (int i = 0; i < corners.Length; i++)
+        {
+            rotated[i] = rotation * corners[i];
+            if (rotated[i].y < minWorldY)
+                minWorldY = rotated[i].y;
+        }
+
+        const float supportTolerance = 0.0005f;
+        for (int i = 0; i < corners.Length; i++)
+        {
+            if (Mathf.Abs(rotated[i].y - minWorldY) <= supportTolerance)
+                supportPoints.Add(corners[i]);
+        }
+
+        return supportPoints.Count > 0;
+    }
+
+    private bool TryGetPrefabLocalBounds(GameObject prefab, out Bounds localBounds)
+    {
+        localBounds = default;
+
+        if (prefab == null)
+            return false;
+
+        GameObject temp = Instantiate(prefab, Vector3.zero, Quaternion.identity);
+        temp.hideFlags = HideFlags.HideAndDontSave;
+
+        bool found = false;
+        Bounds aggregate = new Bounds(temp.transform.position, Vector3.zero);
+
+        Renderer[] renderers = temp.GetComponentsInChildren<Renderer>(true);
+        if (renderers != null && renderers.Length > 0)
+        {
+            aggregate = renderers[0].bounds;
+            for (int i = 1; i < renderers.Length; i++)
+                aggregate.Encapsulate(renderers[i].bounds);
+            found = true;
+        }
+        else
+        {
+            Collider[] colliders = temp.GetComponentsInChildren<Collider>(true);
+            if (colliders != null && colliders.Length > 0)
+            {
+                aggregate = colliders[0].bounds;
+                for (int i = 1; i < colliders.Length; i++)
+                    aggregate.Encapsulate(colliders[i].bounds);
+                found = true;
+            }
+        }
+
+        if (found)
+            localBounds = new Bounds(temp.transform.InverseTransformPoint(aggregate.center), aggregate.size);
+
+        Destroy(temp);
+        return found;
     }
 
     private void HandlePlacement()
@@ -2137,8 +2832,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         snapshotDirty = false;
         nextAutoSnapshotTime = Time.time + autoSnapshotInterval;
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         if (debugLogs)
             Debug.Log($"[DominoSandboxBuilder] Snapshot geri yüklendi. Count={placedObjects.Count}");
@@ -2165,8 +2859,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         pathSegments.Clear();
         ClearPathPreviewGhosts();
 
-        if (pushPointIndicator != null)
-            pushPointIndicator.SetActive(false);
+        SetPushPointIndicatorVisible(false);
 
         for (int i = placedObjects.Count - 1; i >= 0; i--)
         {
