@@ -366,6 +366,51 @@ public class DominoSandboxBuilder : MonoBehaviour
         return found;
     }
 
+    private bool TryGetPlacementVerticalExtent(GameObject prefab, Quaternion rotation, out float halfHeight)
+    {
+        halfHeight = 0.5f;
+
+        if (prefab == null)
+            return false;
+
+        GameObject temp = Instantiate(prefab, Vector3.zero, rotation);
+        temp.hideFlags = HideFlags.HideAndDontSave;
+
+        Bounds bounds;
+        bool found = false;
+
+        Renderer[] renderers = temp.GetComponentsInChildren<Renderer>(true);
+        if (renderers != null && renderers.Length > 0)
+        {
+            bounds = renderers[0].bounds;
+            for (int i = 1; i < renderers.Length; i++)
+                bounds.Encapsulate(renderers[i].bounds);
+
+            found = true;
+        }
+        else
+        {
+            Collider[] colliders = temp.GetComponentsInChildren<Collider>(true);
+            if (colliders != null && colliders.Length > 0)
+            {
+                bounds = colliders[0].bounds;
+                for (int i = 1; i < colliders.Length; i++)
+                    bounds.Encapsulate(colliders[i].bounds);
+
+                found = true;
+            }
+            else
+            {
+                Destroy(temp);
+                return false;
+            }
+        }
+
+        halfHeight = Mathf.Max(bounds.extents.y, 0.01f);
+        Destroy(temp);
+        return found;
+    }
+
     public void ClearSceneAndForgetImmediately()
     {
         if (isClearing)
@@ -489,7 +534,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         Quaternion yawRotation = Quaternion.Euler(0f, currentYaw, 0f);
 
         if (placeSidewaysOnX)
-            yawRotation *= Quaternion.Euler(sidewaysXAngle, 0f, 0f);
+            yawRotation *= Quaternion.Euler(0f, 0f, sidewaysXAngle);
 
         yawRotation *= Quaternion.Euler(prefabRotationOffset);
 
@@ -501,7 +546,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         Quaternion yawRotation = Quaternion.Euler(0f, yaw, 0f);
 
         if (placeSidewaysOnX)
-            yawRotation *= Quaternion.Euler(sidewaysXAngle, 0f, 0f);
+            yawRotation *= Quaternion.Euler(0f, 0f, sidewaysXAngle);
 
         yawRotation *= Quaternion.Euler(prefabRotationOffset);
 
@@ -512,6 +557,9 @@ public class DominoSandboxBuilder : MonoBehaviour
     {
         placeSidewaysOnX = !placeSidewaysOnX;
 
+        if (!isPathMode)
+            UpdatePreview();
+
         if (debugLogs)
             Debug.Log("[DominoSandboxBuilder] Sideways placement: " + placeSidewaysOnX);
     }
@@ -519,6 +567,9 @@ public class DominoSandboxBuilder : MonoBehaviour
     public void SetSidewaysPlacement(bool enabled)
     {
         placeSidewaysOnX = enabled;
+
+        if (!isPathMode)
+            UpdatePreview();
 
         if (debugLogs)
             Debug.Log("[DominoSandboxBuilder] Sideways placement set to: " + placeSidewaysOnX);
@@ -685,10 +736,10 @@ public class DominoSandboxBuilder : MonoBehaviour
         if (selected == null || selected.prefab == null)
             return false;
 
-        if (!TryGetDominoMetrics(selected.prefab, out float dominoHeight, out _, out _))
+        Quaternion placementRotation = GetPlacementRotation();
+        if (!TryGetPlacementVerticalExtent(selected.prefab, placementRotation, out float halfHeight))
             return false;
 
-        float halfHeight = dominoHeight * 0.5f;
         result = hit.point + hit.normal * (halfHeight + surfaceOffset + pathSurfaceYOffset);
         return true;
     }
@@ -1182,13 +1233,25 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, placementMask, QueryTriggerInteraction.Ignore))
         {
-            canPlace = true;
+            PlaceableDefinition selected = GetSelectedPlaceable();
+            if (selected == null || selected.prefab == null)
+            {
+                canPlace = false;
+                SetPreviewVisible(false);
+                return;
+            }
 
-            Bounds bounds = CalculateBounds(previewRenderers);
-            float halfHeight = bounds.extents.y;
-
-            previewPosition = hit.point + hit.normal * (halfHeight + surfaceOffset);
             previewRotation = GetPlacementRotation();
+
+            if (!TryGetPlacementVerticalExtent(selected.prefab, previewRotation, out float halfHeight))
+            {
+                canPlace = false;
+                SetPreviewVisible(false);
+                return;
+            }
+
+            canPlace = true;
+            previewPosition = hit.point + hit.normal * (halfHeight + surfaceOffset);
 
             previewInstance.transform.SetPositionAndRotation(previewPosition, previewRotation);
             SetPreviewVisible(true);
