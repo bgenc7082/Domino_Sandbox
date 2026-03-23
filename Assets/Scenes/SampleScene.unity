@@ -4094,13 +4094,28 @@ MonoBehaviour:
   spacingMultiplier: 0.62
   minimumPathDominoCount: 2
   includePathEndpoints: 1
+  showPathPreview: 1
+  pathPreviewColor: {r: 0, g: 1, b: 1, a: 0.35}
   drawPathPoints: 1
   pathPointColor: {r: 0, g: 1, b: 1, a: 1}
   pathLineColor: {r: 1, g: 0, b: 1, a: 1}
   useSmoothSplinePath: 1
   splineSubdivisionsPerSegment: 12
+  cornerTangentStrength: 0.5
+  maxTangentLengthScale: 0.75
+  useAdaptiveCornerDensity: 1
+  maxDegreesPerDominoOnCurves: 7
+  minimumCurveSpacingScale: 0.55
+  interiorJointTrimScale: 0.18
   debugLogs: 0
   drawRay: 1
+  optimizePlacedRenderers: 1
+  disablePlacedShadowCasting: 1
+  disablePlacedReceiveShadows: 1
+  disableLightProbes: 1
+  disableReflectionProbes: 1
+  disableMotionVectors: 1
+  disableDynamicOcclusion: 1
 --- !u!4 &1958880704
 Transform:
   m_ObjectHideFlags: 0

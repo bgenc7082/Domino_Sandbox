@@ -38,6 +38,25 @@ public class DominoSandboxBuilder : MonoBehaviour
         public Color color;
     }
 
+    private class PathSegmentData
+    {
+        public Vector3 start;
+        public Vector3 end;
+        public int definitionIndex;
+        public Color color;
+        public bool sidewaysOnX;
+        public float yawAtBuildTime;
+        public readonly List<GameObject> spawnedObjects = new List<GameObject>();
+    }
+
+    private struct PathBuildSettings
+    {
+        public int definitionIndex;
+        public Color color;
+        public bool sidewaysOnX;
+        public float yaw;
+    }
+
     [Header("References")]
     [SerializeField] private Camera buildCamera;
 
@@ -50,11 +69,11 @@ public class DominoSandboxBuilder : MonoBehaviour
     [SerializeField] private InputActionReference rotateLeftAction;
     [SerializeField] private InputActionReference rotateRightAction;
     [SerializeField] private InputActionReference placeAction;
-    [SerializeField] private InputActionReference toggleStartPanelAction; // Enter
+    [SerializeField] private InputActionReference toggleStartPanelAction;
     [SerializeField] private InputActionReference holdRightMouseAction;
     [SerializeField] private InputActionReference holdMiddleMouseAction;
-    [SerializeField] private InputActionReference toggleEraseModeAction; // Backspace
-    [SerializeField] private InputActionReference resetSnapshotAction;   // R
+    [SerializeField] private InputActionReference toggleEraseModeAction;
+    [SerializeField] private InputActionReference resetSnapshotAction;
 
     [Header("Placement")]
     [SerializeField] private LayerMask placementMask = ~0;
@@ -114,6 +133,10 @@ public class DominoSandboxBuilder : MonoBehaviour
     [Tooltip("Path yerleştirirken ilk ve son noktayı da kapsasın.")]
     [SerializeField] private bool includePathEndpoints = true;
 
+    [Header("Path Preview")]
+    [SerializeField] private bool showPathPreview = true;
+    [SerializeField] private Color pathPreviewColor = new Color(0f, 1f, 1f, 0.35f);
+
     [Header("Path Mode Debug")]
     [SerializeField] private bool drawPathPoints = true;
     [SerializeField] private Color pathPointColor = Color.cyan;
@@ -122,10 +145,27 @@ public class DominoSandboxBuilder : MonoBehaviour
     [Header("Smooth Path")]
     [SerializeField] private bool useSmoothSplinePath = true;
     [SerializeField, Range(4, 64)] private int splineSubdivisionsPerSegment = 12;
+    [SerializeField, Range(0f, 1f)] private float cornerTangentStrength = 0.5f;
+    [SerializeField, Range(0.1f, 2f)] private float maxTangentLengthScale = 0.75f;
+
+    [Header("Corner Density")]
+    [SerializeField] private bool useAdaptiveCornerDensity = true;
+    [SerializeField, Range(1f, 25f)] private float maxDegreesPerDominoOnCurves = 7f;
+    [SerializeField, Range(0.2f, 1f)] private float minimumCurveSpacingScale = 0.55f;
+    [SerializeField, Range(0f, 0.5f)] private float interiorJointTrimScale = 0.18f;
 
     [Header("Debug")]
     [SerializeField] private bool debugLogs = false;
     [SerializeField] private bool drawRay = false;
+
+    [Header("Render Optimization")]
+    [SerializeField] private bool optimizePlacedRenderers = true;
+    [SerializeField] private bool disablePlacedShadowCasting = true;
+    [SerializeField] private bool disablePlacedReceiveShadows = true;
+    [SerializeField] private bool disableLightProbes = true;
+    [SerializeField] private bool disableReflectionProbes = true;
+    [SerializeField] private bool disableMotionVectors = true;
+    [SerializeField] private bool disableDynamicOcclusion = true;
 
     private GameObject previewInstance;
     private Renderer[] previewRenderers;
@@ -148,20 +188,16 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private readonly List<Vector3> pathPoints = new List<Vector3>();
     private readonly List<GameObject> currentPathObjects = new List<GameObject>();
+    private readonly List<PathSegmentData> pathSegments = new List<PathSegmentData>();
+
+    private readonly List<Vector3> pathPreviewPositions = new List<Vector3>();
+    private readonly List<Quaternion> pathPreviewRotations = new List<Quaternion>();
+    private readonly List<GameObject> pathPreviewGhosts = new List<GameObject>();
 
     private readonly List<PlacedObjectData> placedObjects = new List<PlacedObjectData>();
     private readonly List<PlacedObjectSnapshot> savedSnapshot = new List<PlacedObjectSnapshot>();
 
     private readonly Dictionary<string, Material> runtimeMaterialCache = new Dictionary<string, Material>();
-
-    [Header("Render Optimization")]
-    [SerializeField] private bool optimizePlacedRenderers = true;
-    [SerializeField] private bool disablePlacedShadowCasting = true;
-    [SerializeField] private bool disablePlacedReceiveShadows = true;
-    [SerializeField] private bool disableLightProbes = true;
-    [SerializeField] private bool disableReflectionProbes = true;
-    [SerializeField] private bool disableMotionVectors = true;
-    [SerializeField] private bool disableDynamicOcclusion = true;
 
     public int SelectedPlaceableIndex => selectedPlaceableIndex;
     public bool EraseModeActive => isEraseMode;
@@ -199,6 +235,7 @@ public class DominoSandboxBuilder : MonoBehaviour
     private void OnDestroy()
     {
         ClearRuntimeMaterialCache();
+        ClearPathPreviewGhosts();
     }
 
     private void ClearRuntimeMaterialCache()
@@ -420,10 +457,13 @@ public class DominoSandboxBuilder : MonoBehaviour
         snapshotDirty = false;
         chainPhysicsActivated = false;
         pathPoints.Clear();
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
 
         if (pushPointIndicator != null)
             pushPointIndicator.SetActive(false);
 
+        ClearPathPreviewGhosts();
         ClearCurrentPlacedObjectsImmediate();
     }
 
@@ -553,11 +593,25 @@ public class DominoSandboxBuilder : MonoBehaviour
         return yawRotation;
     }
 
+    private Quaternion GetPlacementRotationFromYawWithSettings(float yaw, bool sidewaysOnX)
+    {
+        Quaternion yawRotation = Quaternion.Euler(0f, yaw, 0f);
+
+        if (sidewaysOnX)
+            yawRotation *= Quaternion.Euler(0f, 0f, sidewaysXAngle);
+
+        yawRotation *= Quaternion.Euler(prefabRotationOffset);
+
+        return yawRotation;
+    }
+
     public void ToggleSidewaysPlacement()
     {
         placeSidewaysOnX = !placeSidewaysOnX;
 
-        if (!isPathMode)
+        if (isPathMode)
+            UpdatePathPreview();
+        else
             UpdatePreview();
 
         if (debugLogs)
@@ -568,7 +622,9 @@ public class DominoSandboxBuilder : MonoBehaviour
     {
         placeSidewaysOnX = enabled;
 
-        if (!isPathMode)
+        if (isPathMode)
+            UpdatePathPreview();
+        else
             UpdatePreview();
 
         if (debugLogs)
@@ -589,9 +645,12 @@ public class DominoSandboxBuilder : MonoBehaviour
             isEraseMode = false;
             isPushMode = false;
             canPlace = false;
-            SetPreviewVisible(false);
+
             pathPoints.Clear();
-            currentPathObjects.Clear();
+            pathPreviewPositions.Clear();
+            pathPreviewRotations.Clear();
+
+            SetPreviewVisible(false);
 
             if (pushPointIndicator != null)
                 pushPointIndicator.SetActive(false);
@@ -599,13 +658,42 @@ public class DominoSandboxBuilder : MonoBehaviour
         else
         {
             pathPoints.Clear();
-            currentPathObjects.Clear();
+            pathPreviewPositions.Clear();
+            pathPreviewRotations.Clear();
+        }
+
+        ClearPathPreviewGhosts();
+        RefreshPushModeVisuals();
+
+        if (debugLogs)
+            Debug.Log("[DominoSandboxBuilder] Path mode: " + isPathMode);
+    }
+
+    public void SetPushMode(bool enabled)
+    {
+        isPushMode = enabled;
+
+        if (isPushMode)
+        {
+            isEraseMode = false;
+            isPathMode = false;
+            canPlace = false;
+            SetPreviewVisible(false);
+            pathPoints.Clear();
+            pathPreviewPositions.Clear();
+            pathPreviewRotations.Clear();
+            ClearPathPreviewGhosts();
         }
 
         RefreshPushModeVisuals();
 
         if (debugLogs)
-            Debug.Log("[DominoSandboxBuilder] Path mode: " + isPathMode);
+            Debug.Log("[DominoSandboxBuilder] Push mode: " + isPushMode);
+    }
+
+    public void TogglePushMode()
+    {
+        SetPushMode(!isPushMode);
     }
 
     private void HandlePushModeToggle()
@@ -613,18 +701,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         if (!WasPressedThisFrame(toggleStartPanelAction))
             return;
 
-        isPushMode = !isPushMode;
-
-        if (isPushMode)
-        {
-            isEraseMode = false;
-            isPathMode = false;
-            pathPoints.Clear();
-            currentPathObjects.Clear();
-        }
-
-        SetPreviewVisible(false);
-        RefreshPushModeVisuals();
+        SetPushMode(!isPushMode);
 
         if (debugLogs)
             Debug.Log($"[DominoSandboxBuilder] Push mode: {isPushMode}");
@@ -667,7 +744,9 @@ public class DominoSandboxBuilder : MonoBehaviour
             isPushMode = false;
             isPathMode = false;
             pathPoints.Clear();
-            currentPathObjects.Clear();
+            pathPreviewPositions.Clear();
+            pathPreviewRotations.Clear();
+            ClearPathPreviewGhosts();
         }
 
         SetPreviewVisible(false);
@@ -680,15 +759,22 @@ public class DominoSandboxBuilder : MonoBehaviour
     private void HandlePathMode()
     {
         canPlace = false;
-        SetPreviewVisible(false);
 
         if (pushPointIndicator != null)
             pushPointIndicator.SetActive(false);
 
         if (IsCommonInputBlocked())
+        {
+            pathPreviewPositions.Clear();
+            pathPreviewRotations.Clear();
+            ClearPathPreviewGhosts();
+            SetPreviewVisible(false);
             return;
+        }
 
-        if (!WasPressedThisFrame(placeAction))
+        UpdatePathPreview();
+
+        if (!IsPlaceRequestedThisFrame())
             return;
 
         if (!TryGetPlacementPointFromCursor(out Vector3 clickedPoint))
@@ -710,10 +796,140 @@ public class DominoSandboxBuilder : MonoBehaviour
             return;
         }
 
-        RebuildCurrentSplinePath();
+        PathBuildSettings settings = CaptureCurrentPathBuildSettings();
+        RebuildPathNeighborhoodAfterPointAdded(settings);
+
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
+        ClearPathPreviewGhosts();
 
         if (debugLogs)
-            Debug.Log($"[DominoSandboxBuilder] Smooth path rebuilt. Point Count={pathPoints.Count}");
+            Debug.Log($"[DominoSandboxBuilder] New path segment built. Segment Count={pathSegments.Count}");
+    }
+
+    private PathBuildSettings CaptureCurrentPathBuildSettings()
+    {
+        return new PathBuildSettings
+        {
+            definitionIndex = selectedPlaceableIndex,
+            color = currentPlaceableColor,
+            sidewaysOnX = placeSidewaysOnX,
+            yaw = currentYaw
+        };
+    }
+
+    private void RebuildPathNeighborhoodAfterPointAdded(PathBuildSettings settings)
+    {
+        int pointCount = pathPoints.Count;
+        if (pointCount < 2)
+            return;
+
+        if (pathSegments.Count > 0 && pointCount >= 3)
+        {
+            int previousSegmentIndex = pointCount - 3;
+            RebuildExistingPathSegment(previousSegmentIndex);
+        }
+
+        Vector3 start = pathPoints[pointCount - 2];
+        Vector3 end = pathPoints[pointCount - 1];
+        BuildOnlyLastPathSegment(start, end, settings);
+    }
+
+    private void RebuildExistingPathSegment(int segmentIndex)
+    {
+        if (segmentIndex < 0 || segmentIndex >= pathSegments.Count)
+            return;
+
+        PathSegmentData segment = pathSegments[segmentIndex];
+        if (segment == null)
+            return;
+
+        RemoveSegmentSpawnedObjects(segment);
+        BuildSegmentObjects(
+            segment,
+            GetPathPointOrNull(segmentIndex - 1),
+            GetPathPointOrNull(segmentIndex + 2));
+
+        for (int i = 0; i < segment.spawnedObjects.Count; i++)
+        {
+            GameObject spawned = segment.spawnedObjects[i];
+            if (spawned != null && !currentPathObjects.Contains(spawned))
+                currentPathObjects.Add(spawned);
+        }
+    }
+
+    private void RemoveSegmentSpawnedObjects(PathSegmentData segment)
+    {
+        if (segment == null)
+            return;
+
+        for (int i = segment.spawnedObjects.Count - 1; i >= 0; i--)
+        {
+            GameObject obj = segment.spawnedObjects[i];
+            if (obj == null)
+                continue;
+
+            currentPathObjects.Remove(obj);
+            RemovePlacedObjectRecord(obj);
+            Destroy(obj);
+        }
+
+        segment.spawnedObjects.Clear();
+    }
+
+    private Vector3? GetPathPointOrNull(int index)
+    {
+        if (index < 0 || index >= pathPoints.Count)
+            return null;
+
+        return pathPoints[index];
+    }
+
+    private void RemovePlacedObjectRecord(GameObject root)
+    {
+        if (root == null)
+            return;
+
+        for (int i = placedObjects.Count - 1; i >= 0; i--)
+        {
+            if (placedObjects[i] != null && placedObjects[i].root == root)
+            {
+                placedObjects.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    private void BuildOnlyLastPathSegment(Vector3 start, Vector3 end, PathBuildSettings settings)
+    {
+        int endIndex = pathPoints.Count - 1;
+        int startIndex = endIndex - 1;
+
+        PathSegmentData segment = new PathSegmentData
+        {
+            start = start,
+            end = end,
+            definitionIndex = settings.definitionIndex,
+            color = settings.color,
+            sidewaysOnX = settings.sidewaysOnX,
+            yawAtBuildTime = settings.yaw
+        };
+
+        BuildSegmentObjects(segment, GetPathPointOrNull(startIndex - 1), GetPathPointOrNull(endIndex + 1));
+
+        if (segment.spawnedObjects.Count > 0)
+        {
+            pathSegments.Add(segment);
+
+            for (int i = 0; i < segment.spawnedObjects.Count; i++)
+                currentPathObjects.Add(segment.spawnedObjects[i]);
+
+            chainPhysicsActivated = false;
+            MarkSnapshotDirty();
+
+            if (saveSnapshotOnEveryBuildChange)
+                SaveSnapshotNow();
+        }
     }
 
     private bool TryGetPlacementPointFromCursor(out Vector3 result)
@@ -744,29 +960,17 @@ public class DominoSandboxBuilder : MonoBehaviour
         return true;
     }
 
-    private void BuildDominoPathBetween(Vector3 start, Vector3 end)
+    private void BuildSegmentObjects(PathSegmentData segment, Vector3? prevPoint, Vector3? nextPoint)
     {
-        List<Vector3> tempPoints = new List<Vector3>(2) { start, end };
-        BuildSplinePathFromControlPoints(tempPoints);
-    }
-
-    private void RebuildCurrentSplinePath()
-    {
-        DestroyCurrentPathObjectsImmediate();
-        BuildSplinePathFromControlPoints(pathPoints);
-    }
-
-    private void BuildSplinePathFromControlPoints(List<Vector3> controlPoints)
-    {
-        if (controlPoints == null || controlPoints.Count < 2)
+        if (segment == null)
             return;
 
-        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (segment.definitionIndex < 0 || segment.definitionIndex >= placeables.Count)
+            return;
+
+        PlaceableDefinition selected = placeables[segment.definitionIndex];
         if (selected == null || selected.prefab == null)
-        {
-            Debug.LogWarning("[DominoSandboxBuilder] Path için geçerli bir placeable seçili değil.");
             return;
-        }
 
         if (!selected.includeInDominoChain)
         {
@@ -784,9 +988,7 @@ public class DominoSandboxBuilder : MonoBehaviour
             ? manualPathSpacing
             : Mathf.Max(dominoDepth * spacingMultiplier, 0.01f);
 
-        List<Vector3> sampledPoints = useSmoothSplinePath
-            ? SampleCatmullRomPolyline(controlPoints, splineSubdivisionsPerSegment)
-            : new List<Vector3>(controlPoints);
+        List<Vector3> sampledPoints = SamplePathSegmentPoints(segment.start, segment.end, prevPoint, nextPoint);
 
         if (sampledPoints == null || sampledPoints.Count < 2)
             return;
@@ -796,51 +998,11 @@ public class DominoSandboxBuilder : MonoBehaviour
             totalLength += Vector3.Distance(sampledPoints[i - 1], sampledPoints[i]);
 
         if (totalLength < 0.001f)
-        {
-            if (debugLogs)
-                Debug.LogWarning("[DominoSandboxBuilder] Path çok kısa. İşlem iptal edildi.");
             return;
-        }
 
-        List<float> distancesToPlace = new List<float>();
-
-        if (includePathEndpoints)
-        {
-            distancesToPlace.Add(0f);
-
-            for (float d = spacing; d < totalLength; d += spacing)
-                distancesToPlace.Add(d);
-
-            if (distancesToPlace.Count == 0 || Mathf.Abs(distancesToPlace[distancesToPlace.Count - 1] - totalLength) > 0.01f)
-                distancesToPlace.Add(totalLength);
-        }
-        else
-        {
-            for (float d = spacing; d <= totalLength - spacing + 0.0001f; d += spacing)
-                distancesToPlace.Add(d);
-        }
-
-        if (distancesToPlace.Count < minimumPathDominoCount)
-        {
-            distancesToPlace.Clear();
-
-            int forcedCount = Mathf.Max(minimumPathDominoCount, includePathEndpoints ? 2 : 1);
-            float startDistance = includePathEndpoints ? 0f : Mathf.Min(spacing, totalLength * 0.25f);
-            float endDistance = includePathEndpoints ? totalLength : Mathf.Max(totalLength - spacing, startDistance);
-
-            if (forcedCount == 1)
-            {
-                distancesToPlace.Add((startDistance + endDistance) * 0.5f);
-            }
-            else
-            {
-                for (int i = 0; i < forcedCount; i++)
-                {
-                    float t = i / (float)(forcedCount - 1);
-                    distancesToPlace.Add(Mathf.Lerp(startDistance, endDistance, t));
-                }
-            }
-        }
+        bool includeStartPoint = !prevPoint.HasValue;
+        bool includeEndPoint = !nextPoint.HasValue;
+        List<float> distancesToPlace = BuildPlacementDistances(sampledPoints, totalLength, spacing, includeStartPoint, includeEndPoint);
 
         for (int i = 0; i < distancesToPlace.Count; i++)
         {
@@ -848,31 +1010,426 @@ public class DominoSandboxBuilder : MonoBehaviour
 
             Vector3 flatTangent = new Vector3(tangent.x, 0f, tangent.z);
             if (flatTangent.sqrMagnitude < 0.0001f)
-            {
-                if (i > 0)
-                    flatTangent = currentPathObjects[currentPathObjects.Count - 1].transform.forward;
-                else
-                    flatTangent = Vector3.forward;
-            }
+                flatTangent = Vector3.forward;
 
             float yaw = Mathf.Atan2(flatTangent.x, flatTangent.z) * Mathf.Rad2Deg;
-            Quaternion rotation = GetPlacementRotationFromYaw(yaw);
+            Quaternion rotation = GetPlacementRotationFromYawWithSettings(yaw, segment.sidewaysOnX);
 
-            GameObject spawned = SpawnPathDomino(selectedPlaceableIndex, pos, rotation);
+            GameObject spawned = SpawnPathDominoWithSettings(segment.definitionIndex, pos, rotation, segment.color);
             if (spawned != null)
-                currentPathObjects.Add(spawned);
+                segment.spawnedObjects.Add(spawned);
         }
-
-        chainPhysicsActivated = false;
-        MarkSnapshotDirty();
-
-        if (saveSnapshotOnEveryBuildChange)
-            SaveSnapshotNow();
 
         if (debugLogs)
         {
-            Debug.Log($"[DominoSandboxBuilder] Smooth path domino placed. Count={currentPathObjects.Count}, Length={totalLength:F3}, Spacing={spacing:F3}, Width={dominoWidth:F3}, Depth={dominoDepth:F3}");
+            Debug.Log($"[DominoSandboxBuilder] Segment built. Count={segment.spawnedObjects.Count}, Length={totalLength:F3}, Spacing={spacing:F3}, Width={dominoWidth:F3}, Depth={dominoDepth:F3}");
         }
+    }
+
+    private void UpdatePathPreview()
+    {
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
+
+        if (!showPathPreview)
+        {
+            ClearPathPreviewGhosts();
+            SetPreviewVisible(false);
+            return;
+        }
+
+        if (previewInstance == null)
+        {
+            ClearPathPreviewGhosts();
+            SetPreviewVisible(false);
+            return;
+        }
+
+        if (!TryGetPlacementPointFromCursor(out Vector3 hoverPoint))
+        {
+            ClearPathPreviewGhosts();
+            SetPreviewVisible(false);
+            return;
+        }
+
+        if (pathPoints.Count == 0)
+        {
+            ClearPathPreviewGhosts();
+
+            PlaceableDefinition selected = GetSelectedPlaceable();
+            if (selected != null && selected.supportsColorOverride && previewRuntimeMaterial != null)
+                SetPreviewMaterialColorSafe(previewRuntimeMaterial, currentPlaceableColor);
+
+            previewRotation = GetPlacementRotation();
+            previewPosition = hoverPoint;
+            previewInstance.transform.SetPositionAndRotation(previewPosition, previewRotation);
+            SetPreviewVisible(true);
+            return;
+        }
+
+        BuildPathPreviewBetween(pathPoints[pathPoints.Count - 1], hoverPoint);
+        RebuildPathPreviewGhosts();
+        SetPreviewVisible(false);
+    }
+
+    private void BuildPathPreviewBetween(Vector3 start, Vector3 end)
+    {
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected == null || selected.prefab == null)
+            return;
+
+        if (!TryGetDominoMetrics(selected.prefab, out _, out _, out float dominoDepth))
+            return;
+
+        float spacing = manualPathSpacing > 0.0001f
+            ? manualPathSpacing
+            : Mathf.Max(dominoDepth * spacingMultiplier, 0.01f);
+
+        Vector3? prevPoint = pathPoints.Count >= 2
+            ? pathPoints[pathPoints.Count - 2]
+            : (Vector3?)null;
+
+        List<Vector3> sampledPoints = SamplePathSegmentPoints(start, end, prevPoint, null);
+
+        if (sampledPoints == null || sampledPoints.Count < 2)
+            return;
+
+        float totalLength = 0f;
+        for (int i = 1; i < sampledPoints.Count; i++)
+            totalLength += Vector3.Distance(sampledPoints[i - 1], sampledPoints[i]);
+
+        if (totalLength < 0.001f)
+            return;
+
+        bool includeStartPoint = pathPoints.Count < 2;
+        bool includeEndPoint = true;
+        List<float> distancesToPlace = BuildPlacementDistances(sampledPoints, totalLength, spacing, includeStartPoint, includeEndPoint);
+
+        for (int i = 0; i < distancesToPlace.Count; i++)
+        {
+            GetPointAndTangentAtDistance(sampledPoints, distancesToPlace[i], out Vector3 pos, out Vector3 tangent);
+
+            Vector3 flatTangent = new Vector3(tangent.x, 0f, tangent.z);
+            if (flatTangent.sqrMagnitude < 0.0001f)
+                flatTangent = Vector3.forward;
+
+            float yaw = Mathf.Atan2(flatTangent.x, flatTangent.z) * Mathf.Rad2Deg;
+            Quaternion rotation = GetPlacementRotationFromYawWithSettings(yaw, placeSidewaysOnX);
+
+            pathPreviewPositions.Add(pos);
+            pathPreviewRotations.Add(rotation);
+        }
+    }
+
+
+    private List<float> BuildPlacementDistances(List<Vector3> polyline, float totalLength, float spacing, bool includeStartPoint, bool includeEndPoint)
+    {
+        List<float> distancesToPlace = useAdaptiveCornerDensity
+            ? BuildAdaptivePlacementDistances(polyline, totalLength, spacing, includeStartPoint, includeEndPoint)
+            : BuildUniformPlacementDistances(totalLength, spacing, includeStartPoint, includeEndPoint);
+
+        EnsureMinimumPlacementCount(distancesToPlace, totalLength, spacing, includeStartPoint, includeEndPoint);
+        return distancesToPlace;
+    }
+
+    private float GetInteriorJointTrimDistance(float totalLength, float spacing)
+    {
+        float trimBySpacing = Mathf.Max(0f, spacing * interiorJointTrimScale);
+        float trimByLength = Mathf.Max(0f, totalLength * 0.08f);
+        return Mathf.Min(trimBySpacing, trimByLength);
+    }
+
+    private List<float> BuildAdaptivePlacementDistances(List<Vector3> polyline, float totalLength, float spacing, bool includeStartPoint, bool includeEndPoint)
+    {
+        if (polyline == null || polyline.Count < 2)
+            return BuildUniformPlacementDistances(totalLength, spacing, includeStartPoint, includeEndPoint);
+
+        List<float> distances = new List<float>();
+
+        float interiorTrim = GetInteriorJointTrimDistance(totalLength, spacing);
+        float startDistance = includeStartPoint ? 0f : Mathf.Min(interiorTrim, Mathf.Max(0f, totalLength * 0.15f));
+        float endLimit = includeEndPoint ? totalLength : Mathf.Max(totalLength - Mathf.Min(interiorTrim, Mathf.Max(0f, totalLength * 0.15f)), startDistance);
+
+        if (includePathEndpoints && includeStartPoint)
+            distances.Add(0f);
+
+        if (endLimit <= startDistance + 0.0001f)
+        {
+            if (includeEndPoint && (!includePathEndpoints || distances.Count == 0 || Mathf.Abs(distances[distances.Count - 1] - totalLength) > 0.01f))
+                distances.Add(totalLength);
+            return distances;
+        }
+
+        float currentDistance = startDistance;
+        if (!includePathEndpoints && !includeStartPoint)
+            currentDistance = startDistance;
+
+        if (!includePathEndpoints && includeStartPoint)
+            currentDistance = 0f;
+
+        if (!includePathEndpoints || !includeStartPoint)
+            distances.Add(currentDistance);
+
+        float safeMinStep = Mathf.Max(0.01f, spacing * minimumCurveSpacingScale);
+        float safeMaxAngle = Mathf.Max(1f, maxDegreesPerDominoOnCurves);
+
+        int guard = 0;
+        while (currentDistance < endLimit - 0.0001f && guard++ < 10000)
+        {
+            float testDistance = Mathf.Min(currentDistance + spacing, endLimit);
+
+            GetPointAndTangentAtDistance(polyline, currentDistance, out _, out Vector3 startTangent);
+            GetPointAndTangentAtDistance(polyline, testDistance, out _, out Vector3 endTangent);
+
+            Vector3 a = new Vector3(startTangent.x, 0f, startTangent.z).normalized;
+            Vector3 b = new Vector3(endTangent.x, 0f, endTangent.z).normalized;
+
+            if (a.sqrMagnitude < 0.0001f) a = Vector3.forward;
+            if (b.sqrMagnitude < 0.0001f) b = a;
+
+            float angle = Vector3.Angle(a, b);
+            float spacingScale = angle > safeMaxAngle
+                ? Mathf.Clamp01(safeMaxAngle / angle)
+                : 1f;
+
+            spacingScale = Mathf.Clamp(spacingScale, minimumCurveSpacingScale, 1f);
+
+            float step = Mathf.Max(safeMinStep, spacing * spacingScale);
+            float nextDistance = Mathf.Min(currentDistance + step, endLimit);
+
+            if (endLimit - nextDistance < safeMinStep * 0.45f)
+                nextDistance = endLimit;
+
+            if (nextDistance <= currentDistance + 0.0001f)
+                break;
+
+            currentDistance = nextDistance;
+
+            if (!includeEndPoint && currentDistance >= totalLength - 0.0001f)
+                break;
+
+            if (distances.Count == 0 || Mathf.Abs(distances[distances.Count - 1] - currentDistance) > 0.002f)
+                distances.Add(currentDistance);
+        }
+
+        if (includePathEndpoints && includeEndPoint)
+        {
+            if (distances.Count == 0 || Mathf.Abs(distances[distances.Count - 1] - totalLength) > 0.01f)
+                distances.Add(totalLength);
+        }
+        else if (!includeEndPoint && distances.Count > 0 && distances[distances.Count - 1] >= totalLength - 0.0001f)
+        {
+            distances.RemoveAt(distances.Count - 1);
+        }
+
+        return distances;
+    }
+
+    private List<float> BuildUniformPlacementDistances(float totalLength, float spacing, bool includeStartPoint, bool includeEndPoint)
+    {
+        List<float> distancesToPlace = new List<float>();
+
+        float interiorTrim = GetInteriorJointTrimDistance(totalLength, spacing);
+
+        if (includePathEndpoints)
+        {
+            float startDistance = includeStartPoint ? 0f : interiorTrim;
+            float endDistance = includeEndPoint ? totalLength : Mathf.Max(totalLength - interiorTrim, startDistance);
+
+            if (includeStartPoint)
+                distancesToPlace.Add(0f);
+            else if (startDistance > 0.0001f)
+                distancesToPlace.Add(startDistance);
+
+            for (float d = spacing; d < totalLength; d += spacing)
+            {
+                if (!includeStartPoint && d < startDistance)
+                    continue;
+
+                if (!includeEndPoint && d > endDistance)
+                    break;
+
+                distancesToPlace.Add(d);
+            }
+
+            if (includeEndPoint)
+            {
+                if (distancesToPlace.Count == 0 || Mathf.Abs(distancesToPlace[distancesToPlace.Count - 1] - totalLength) > 0.01f)
+                    distancesToPlace.Add(totalLength);
+            }
+            else if (endDistance > 0.0001f)
+            {
+                if (distancesToPlace.Count == 0 || Mathf.Abs(distancesToPlace[distancesToPlace.Count - 1] - endDistance) > 0.01f)
+                    distancesToPlace.Add(endDistance);
+            }
+        }
+        else
+        {
+            float startDistance = includeStartPoint ? 0f : interiorTrim;
+            float endDistance = includeEndPoint ? totalLength : Mathf.Max(totalLength - interiorTrim, startDistance);
+
+            for (float d = startDistance; d <= endDistance + 0.0001f; d += spacing)
+            {
+                if (!includeStartPoint && d <= 0.0001f)
+                    continue;
+
+                if (!includeEndPoint && d >= totalLength - 0.0001f)
+                    continue;
+
+                distancesToPlace.Add(d);
+            }
+        }
+
+        return distancesToPlace;
+    }
+
+    private void EnsureMinimumPlacementCount(List<float> distancesToPlace, float totalLength, float spacing, bool includeStartPoint, bool includeEndPoint)
+    {
+        if (distancesToPlace.Count >= minimumPathDominoCount)
+            return;
+
+        distancesToPlace.Clear();
+
+        float fallbackStart = includeStartPoint ? 0f : Mathf.Min(spacing, totalLength * 0.25f);
+        float fallbackEnd = includeEndPoint ? totalLength : Mathf.Max(totalLength - spacing, fallbackStart);
+
+        int forcedCount = Mathf.Max(minimumPathDominoCount, (includeStartPoint || includeEndPoint || includePathEndpoints) ? 2 : 1);
+
+        if (Mathf.Abs(fallbackEnd - fallbackStart) < 0.0001f)
+        {
+            distancesToPlace.Add(fallbackStart);
+            return;
+        }
+
+        if (forcedCount == 1)
+        {
+            distancesToPlace.Add((fallbackStart + fallbackEnd) * 0.5f);
+        }
+        else
+        {
+            for (int i = 0; i < forcedCount; i++)
+            {
+                float t = i / (float)(forcedCount - 1);
+                distancesToPlace.Add(Mathf.Lerp(fallbackStart, fallbackEnd, t));
+            }
+        }
+    }
+
+    private List<Vector3> SamplePathSegmentPoints(Vector3 start, Vector3 end, Vector3? prevPoint, Vector3? nextPoint)
+    {
+        List<Vector3> result = new List<Vector3>();
+
+        if (!useSmoothSplinePath)
+        {
+            result.Add(start);
+            result.Add(end);
+            return result;
+        }
+
+        Vector3 direct = end - start;
+        if (direct.sqrMagnitude < 0.000001f)
+        {
+            result.Add(start);
+            result.Add(end);
+            return result;
+        }
+
+        float segmentLength = direct.magnitude;
+        float tangentClampLength = Mathf.Max(0.001f, segmentLength * maxTangentLengthScale);
+
+        Vector3 startTangent = prevPoint.HasValue
+            ? ((end - prevPoint.Value) * 0.5f * cornerTangentStrength)
+            : direct;
+
+        Vector3 endTangent = nextPoint.HasValue
+            ? ((nextPoint.Value - start) * 0.5f * cornerTangentStrength)
+            : direct;
+
+        startTangent = Vector3.ClampMagnitude(startTangent, tangentClampLength);
+        endTangent = Vector3.ClampMagnitude(endTangent, tangentClampLength);
+
+        int steps = Mathf.Max(2, splineSubdivisionsPerSegment);
+        for (int step = 0; step < steps; step++)
+        {
+            float t = step / (float)steps;
+            Vector3 point = CubicHermite(start, end, startTangent, endTangent, t);
+
+            if (result.Count == 0 || Vector3.Distance(result[result.Count - 1], point) > 0.0005f)
+                result.Add(point);
+        }
+
+        if (result.Count == 0 || Vector3.Distance(result[result.Count - 1], end) > 0.0005f)
+            result.Add(end);
+
+        return result;
+    }
+
+    private static Vector3 CubicHermite(Vector3 start, Vector3 end, Vector3 startTangent, Vector3 endTangent, float t)
+    {
+        float t2 = t * t;
+        float t3 = t2 * t;
+
+        float h00 = 2f * t3 - 3f * t2 + 1f;
+        float h10 = t3 - 2f * t2 + t;
+        float h01 = -2f * t3 + 3f * t2;
+        float h11 = t3 - t2;
+
+        return (h00 * start) + (h10 * startTangent) + (h01 * end) + (h11 * endTangent);
+    }
+
+    private void RebuildPathPreviewGhosts()
+    {
+        ClearPathPreviewGhosts();
+
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected == null || selected.prefab == null)
+            return;
+
+        if (pathPreviewPositions.Count == 0 || pathPreviewRotations.Count != pathPreviewPositions.Count)
+            return;
+
+        for (int i = 0; i < pathPreviewPositions.Count; i++)
+        {
+            GameObject ghost = Instantiate(selected.prefab, pathPreviewPositions[i], pathPreviewRotations[i]);
+            ghost.name = selected.prefab.name + "_PathPreviewGhost_" + i;
+
+            Renderer[] rends = ghost.GetComponentsInChildren<Renderer>(true);
+            Collider[] cols = ghost.GetComponentsInChildren<Collider>(true);
+            Rigidbody[] rbs = ghost.GetComponentsInChildren<Rigidbody>(true);
+
+            for (int c = 0; c < cols.Length; c++)
+                cols[c].enabled = false;
+
+            for (int r = 0; r < rbs.Length; r++)
+            {
+                rbs[r].isKinematic = true;
+                rbs[r].useGravity = false;
+                rbs[r].detectCollisions = false;
+            }
+
+            Material ghostMat = new Material(selected.previewMaterial);
+
+            if (selected.supportsColorOverride)
+            {
+                Color previewColor = currentPlaceableColor;
+                previewColor.a = pathPreviewColor.a;
+                SetPreviewMaterialColorSafe(ghostMat, previewColor);
+            }
+
+            ApplyMaterialToRenderers(rends, ghostMat);
+            pathPreviewGhosts.Add(ghost);
+        }
+    }
+
+    private void ClearPathPreviewGhosts()
+    {
+        for (int i = pathPreviewGhosts.Count - 1; i >= 0; i--)
+        {
+            if (pathPreviewGhosts[i] != null)
+                Destroy(pathPreviewGhosts[i]);
+        }
+
+        pathPreviewGhosts.Clear();
     }
 
     private List<Vector3> SampleCatmullRomPolyline(List<Vector3> controlPoints, int subdivisionsPerSegment)
@@ -930,8 +1487,8 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private void GetPointAndTangentAtDistance(List<Vector3> polyline, float targetDistance, out Vector3 position, out Vector3 tangent)
     {
-        position = polyline[0];
-        tangent = polyline.Count > 1 ? (polyline[1] - polyline[0]).normalized : Vector3.forward;
+        position = polyline != null && polyline.Count > 0 ? polyline[0] : Vector3.zero;
+        tangent = polyline != null && polyline.Count > 1 ? (polyline[1] - polyline[0]).normalized : Vector3.forward;
 
         if (polyline == null || polyline.Count == 0)
             return;
@@ -970,33 +1527,40 @@ public class DominoSandboxBuilder : MonoBehaviour
             : Vector3.forward;
     }
 
-    private void DestroyCurrentPathObjectsImmediate()
+    private void ClearPathSegments()
     {
-        if (currentPathObjects.Count == 0)
-            return;
-
-        for (int i = currentPathObjects.Count - 1; i >= 0; i--)
+        for (int i = pathSegments.Count - 1; i >= 0; i--)
         {
-            GameObject go = currentPathObjects[i];
-            if (go == null)
+            PathSegmentData seg = pathSegments[i];
+            if (seg == null)
                 continue;
 
-            for (int p = placedObjects.Count - 1; p >= 0; p--)
+            for (int j = seg.spawnedObjects.Count - 1; j >= 0; j--)
             {
-                if (placedObjects[p] != null && placedObjects[p].root == go)
+                GameObject go = seg.spawnedObjects[j];
+                if (go == null)
+                    continue;
+
+                for (int p = placedObjects.Count - 1; p >= 0; p--)
                 {
-                    placedObjects.RemoveAt(p);
-                    break;
+                    if (placedObjects[p] != null && placedObjects[p].root == go)
+                    {
+                        placedObjects.RemoveAt(p);
+                        break;
+                    }
                 }
+
+                Destroy(go);
             }
 
-            Destroy(go);
+            seg.spawnedObjects.Clear();
         }
 
+        pathSegments.Clear();
         currentPathObjects.Clear();
     }
 
-    private GameObject SpawnPathDomino(int definitionIndex, Vector3 position, Quaternion rotation)
+    private GameObject SpawnPathDominoWithSettings(int definitionIndex, Vector3 position, Quaternion rotation, Color forcedColor)
     {
         if (definitionIndex < 0 || definitionIndex >= placeables.Count)
             return null;
@@ -1014,13 +1578,11 @@ public class DominoSandboxBuilder : MonoBehaviour
         foreach (Rigidbody rb in rbs)
             ConfigurePlacedStaticBody(rb);
 
-        Color placedColor = currentPlaceableColor;
-
         Renderer[] spawnedRenderers = spawned.GetComponentsInChildren<Renderer>(true);
 
         if (def.supportsColorOverride && def.baseMaterial != null)
         {
-            ApplySharedMaterialAndColorOverride(spawnedRenderers, def.baseMaterial, placedColor);
+            ApplySharedMaterialAndColorOverride(spawnedRenderers, def.baseMaterial, forcedColor);
         }
         else if (optimizePlacedRenderers)
         {
@@ -1032,7 +1594,7 @@ public class DominoSandboxBuilder : MonoBehaviour
         {
             root = spawned,
             definitionIndex = definitionIndex,
-            placedColor = placedColor
+            placedColor = forcedColor
         });
 
         return spawned;
@@ -1225,6 +1787,10 @@ public class DominoSandboxBuilder : MonoBehaviour
             return;
         }
 
+        PlaceableDefinition selected = GetSelectedPlaceable();
+        if (selected != null && selected.supportsColorOverride)
+            UpdatePreviewMaterialColor();
+
         Vector2 screenPos = pointAction.action.ReadValue<Vector2>();
         Ray ray = buildCamera.ScreenPointToRay(screenPos);
 
@@ -1233,7 +1799,6 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, placementMask, QueryTriggerInteraction.Ignore))
         {
-            PlaceableDefinition selected = GetSelectedPlaceable();
             if (selected == null || selected.prefab == null)
             {
                 canPlace = false;
@@ -1265,7 +1830,7 @@ public class DominoSandboxBuilder : MonoBehaviour
 
     private void HandlePlacement()
     {
-        if (!WasPressedThisFrame(placeAction))
+        if (!IsPlaceRequestedThisFrame())
             return;
 
         if (IsBuildInputBlocked())
@@ -1383,6 +1948,8 @@ public class DominoSandboxBuilder : MonoBehaviour
             }
         }
 
+        RemoveObjectFromPathSegments(root);
+
         Destroy(root);
         chainPhysicsActivated = false;
         MarkSnapshotDirty();
@@ -1392,6 +1959,26 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         if (debugLogs)
             Debug.Log("[DominoSandboxBuilder] Obje silindi.");
+    }
+
+    private void RemoveObjectFromPathSegments(GameObject root)
+    {
+        if (root == null)
+            return;
+
+        for (int i = pathSegments.Count - 1; i >= 0; i--)
+        {
+            PathSegmentData seg = pathSegments[i];
+            if (seg == null)
+                continue;
+
+            seg.spawnedObjects.Remove(root);
+
+            if (seg.spawnedObjects.Count == 0)
+                pathSegments.RemoveAt(i);
+        }
+
+        currentPathObjects.Remove(root);
     }
 
     public void StartDominoChain()
@@ -1535,9 +2122,13 @@ public class DominoSandboxBuilder : MonoBehaviour
         }
 
         ClearCurrentPlacedObjectsImmediate();
+        ClearPathPreviewGhosts();
+
         chainPhysicsActivated = false;
         pathPoints.Clear();
-
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
+        pathSegments.Clear();
         currentPathObjects.Clear();
 
         for (int i = 0; i < savedSnapshot.Count; i++)
@@ -1569,6 +2160,10 @@ public class DominoSandboxBuilder : MonoBehaviour
         snapshotDirty = false;
         chainPhysicsActivated = false;
         pathPoints.Clear();
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
+        pathSegments.Clear();
+        ClearPathPreviewGhosts();
 
         if (pushPointIndicator != null)
             pushPointIndicator.SetActive(false);
@@ -1604,6 +2199,7 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         placedObjects.Clear();
         currentPathObjects.Clear();
+        pathSegments.Clear();
     }
 
     private void SpawnFromSnapshot(PlacedObjectSnapshot snapshot, int index)
@@ -1657,6 +2253,9 @@ public class DominoSandboxBuilder : MonoBehaviour
 
         selectedPlaceableIndex = index;
         RebuildPreview();
+
+        if (isPathMode)
+            UpdatePathPreview();
     }
 
     public void SelectPlaceableById(string id)
@@ -1679,7 +2278,11 @@ public class DominoSandboxBuilder : MonoBehaviour
     public void SetDominoColor(Color newColor)
     {
         currentPlaceableColor = newColor;
-        UpdatePreviewMaterialColor();
+
+        if (isPathMode)
+            UpdatePathPreview();
+        else
+            UpdatePreviewMaterialColor();
     }
 
     public void SetDominoColorFromRGB(float r, float g, float b)
@@ -1691,7 +2294,10 @@ public class DominoSandboxBuilder : MonoBehaviour
             1f
         );
 
-        UpdatePreviewMaterialColor();
+        if (isPathMode)
+            UpdatePathPreview();
+        else
+            UpdatePreviewMaterialColor();
     }
 
     public Color GetCurrentDominoColor()
@@ -1874,18 +2480,6 @@ public class DominoSandboxBuilder : MonoBehaviour
         return false;
     }
 
-    private Bounds CalculateBounds(Renderer[] rends)
-    {
-        if (rends == null || rends.Length == 0)
-            return new Bounds(previewInstance != null ? previewInstance.transform.position : Vector3.zero, Vector3.one);
-
-        Bounds bounds = rends[0].bounds;
-        for (int i = 1; i < rends.Length; i++)
-            bounds.Encapsulate(rends[i].bounds);
-
-        return bounds;
-    }
-
     private void SetPreviewVisible(bool visible)
     {
         if (previewRenderers == null)
@@ -1895,11 +2489,15 @@ public class DominoSandboxBuilder : MonoBehaviour
             rend.enabled = visible;
     }
 
-
     public void ClearPathPoints()
     {
-        DestroyCurrentPathObjectsImmediate();
+        ClearPathSegments();
+        currentPathObjects.Clear();
         pathPoints.Clear();
+        pathPreviewPositions.Clear();
+        pathPreviewRotations.Clear();
+        ClearPathPreviewGhosts();
+        SetPreviewVisible(false);
 
         if (debugLogs)
             Debug.Log("[DominoSandboxBuilder] Path points cleared.");
@@ -1942,6 +2540,14 @@ public class DominoSandboxBuilder : MonoBehaviour
             Gizmos.DrawLine(pathPoints[pathPoints.Count - 1], hoverPoint);
             Gizmos.DrawSphere(hoverPoint, 0.06f);
         }
+
+        if (Application.isPlaying && showPathPreview && pathPreviewPositions != null && pathPreviewPositions.Count > 0)
+        {
+            Gizmos.color = Color.yellow;
+
+            for (int i = 0; i < pathPreviewPositions.Count; i++)
+                Gizmos.DrawWireCube(pathPreviewPositions[i], new Vector3(0.05f, 0.1f, 0.05f));
+        }
     }
 
     private static void EnableAction(InputActionReference actionRef)
@@ -1952,6 +2558,11 @@ public class DominoSandboxBuilder : MonoBehaviour
     private static void DisableAction(InputActionReference actionRef)
     {
         actionRef?.action?.Disable();
+    }
+
+    private bool IsPlaceRequestedThisFrame()
+    {
+        return WasPressedThisFrame(placeAction);
     }
 
     private static bool WasPressedThisFrame(InputActionReference actionRef)
