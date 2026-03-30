@@ -78,7 +78,7 @@ public class DominoSandboxBuilder : MonoBehaviour
     [Header("Placement")]
     [SerializeField] private LayerMask placementMask = ~0;
     [SerializeField] private float maxRayDistance = 500f;
-    [SerializeField] private float surfaceOffset = 0.01f;
+    [SerializeField] private float surfaceOffset = 0.0001f;
 
     [Header("Placement Orientation")]
     [SerializeField] private bool placeSidewaysOnX = false;
@@ -97,7 +97,7 @@ public class DominoSandboxBuilder : MonoBehaviour
     [SerializeField] private float magnetSnapRadius = 0.35f;
     [SerializeField] private float magnetGridSize = 1f;
     [SerializeField] private float magnetGridLineSnapThreshold = 0.2f;
-    [SerializeField] private float magnetSurfaceContactOffset = 0.0005f;
+    [SerializeField] private float magnetSurfaceContactOffset = 0.00005f;
     [SerializeField] private GameObject magnetModeOnText;
     [SerializeField] private GameObject magnetModeOffText;
 

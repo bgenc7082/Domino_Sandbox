@@ -50980,7 +50980,7 @@ MonoBehaviour:
     serializedVersion: 2
     m_Bits: 192
   maxRayDistance: 500
-  surfaceOffset: 0.01
+  surfaceOffset: 0.0001
   placeSidewaysOnX: 0
   sidewaysXAngle: 90
   allowCornerPivotEditing: 1
@@ -50993,10 +50993,13 @@ MonoBehaviour:
   magnetSnapRadius: 0.15
   magnetGridSize: 1
   magnetGridLineSnapThreshold: 0.2
+  magnetSurfaceContactOffset: 0.0005
   magnetModeOnText: {fileID: 428044599}
   magnetModeOffText: {fileID: 1209912396}
   prefabRotationOffset: {x: 0, y: 90, z: 0}
   rotationStep: 15
+  heldRotateDelay: 0.22
+  heldRotateTotalStep: 90
   eraseMask:
     serializedVersion: 2
     m_Bits: 128
@@ -51023,7 +51026,7 @@ MonoBehaviour:
   isPathMode: 0
   pathSurfaceYOffset: 0
   manualPathSpacing: 0
-  spacingMultiplier: 0.62
+  spacingMultiplier: 1
   minimumPathDominoCount: 2
   includePathEndpoints: 0
   showPathPreview: 1
